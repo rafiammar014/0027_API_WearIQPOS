@@ -3,20 +3,25 @@ const db = require('../config/db');
 exports.getCategories = async (req, res) => {
   try {
     const searchQuery = req.query.q ? `%${req.query.q}%` : null;
-    let queryText = 'SELECT * FROM categories';
+    let queryText = `
+      SELECT c.*, COUNT(pv.id)::int AS total_produk
+      FROM categories c
+      LEFT JOIN product_variants pv ON pv.category_id = c.id
+    `;
     const params = [];
 
     if (searchQuery) {
-      queryText += ' WHERE nama_kategori ILIKE $1';
+      queryText += ' WHERE c.nama_kategori ILIKE $1';
       params.push(searchQuery);
     }
-    queryText += ' ORDER BY id ASC';
+    queryText += ' GROUP BY c.id ORDER BY c.id ASC';
 
     const result = await db.query(queryText, params);
     const mapped = result.rows.map((row) => ({
       id: row.id.toString(),
       name: row.nama_kategori,
       description: row.deskripsi || '',
+      total_produk: parseInt(row.total_produk || 0, 10),
     }));
 
     return res.json(mapped);
@@ -83,7 +88,7 @@ exports.deleteCategory = async (req, res) => {
     // Cek apakah ada produk terikat
     const checkProducts = await db.query('SELECT id FROM product_variants WHERE category_id = $1 LIMIT 1', [id]);
     if (checkProducts.rows.length > 0) {
-      return res.status(400).json({ message: 'Tidak dapat menghapus kategori yang masih memiliki produk.' });
+      return res.status(409).json({ message: 'Tidak dapat menghapus kategori yang masih memiliki produk.' });
     }
 
     const result = await db.query('DELETE FROM categories WHERE id = $1 RETURNING id', [id]);
