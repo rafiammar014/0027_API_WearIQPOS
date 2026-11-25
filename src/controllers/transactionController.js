@@ -77,7 +77,6 @@ exports.createTransaction = async (req, res) => {
     } = req.body;
 
     const userId = cashier_id || (req.user ? req.user.id : 1);
-    const invNumber = invoice_number || `INV-${Date.now()}`;
     const payMethod = payment_method || 'TUNAI';
 
     if (!items || items.length === 0) {
@@ -86,6 +85,35 @@ exports.createTransaction = async (req, res) => {
 
     // Mulai transaksi atomik PostgreSQL
     await client.query('BEGIN');
+
+    // Format invoice seragam: INV-YYYYMMDD-XXX (3 digit urutan harian berdasarkan tanggal WIB)
+    let invNumber = invoice_number && /^INV-\d{8}-\d{3,}$/.test(String(invoice_number))
+      ? String(invoice_number)
+      : null;
+
+    if (!invNumber) {
+      const wibDate = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Jakarta',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date()); // YYYY-MM-DD
+      const datePart = wibDate.replace(/-/g, '');
+      const seqRes = await client.query(
+        `SELECT COALESCE(MAX(
+           CASE
+             WHEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$') IS NOT NULL
+             THEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$')::int
+             ELSE 0
+           END
+         ), 0) AS max_seq
+         FROM transactions
+         WHERE kode_invoice LIKE $1`,
+        [`INV-${datePart}-%`]
+      );
+      const nextSeq = Number(seqRes.rows[0]?.max_seq || 0) + 1;
+      invNumber = `INV-${datePart}-${String(nextSeq).padStart(3, '0')}`;
+    }
 
     // 1. Validasi stok untuk setiap item
     let calculatedTotal = 0;
@@ -105,7 +133,7 @@ exports.createTransaction = async (req, res) => {
       const variant = variantRes.rows[0];
       if (variant.stok < item.quantity) {
         await client.query('ROLLBACK');
-        return res.status(400).json({
+        return res.status(409).json({
           message: `Stok "${variant.nama_produk}" tidak mencukupi (sisa: ${variant.stok}, dipesan: ${item.quantity}).`,
         });
       }
@@ -170,8 +198,13 @@ exports.createTransaction = async (req, res) => {
       id: newTx.id.toString(),
       invoice_number: newTx.kode_invoice,
       cashier_id: newTx.user_id.toString(),
+      cashier_name: req.user ? req.user.nama_lengkap : 'Kasir',
+      customer_name: newTx.nama_pelanggan,
       total_amount: parseFloat(newTx.total_harga),
       payment_method: newTx.metode_pembayaran,
+      amount_paid: parseFloat(newTx.uang_bayar || 0),
+      change: parseFloat(newTx.kembalian || 0),
+      note: newTx.catatan || '',
       created_at: newTx.created_at,
       items: savedItems,
     });
@@ -221,5 +254,153 @@ exports.deleteTransaction = async (req, res) => {
     return res.status(500).json({ message: 'Gagal membatalkan transaksi.', error: error.message });
   } finally {
     client.release();
+  }
+};
+
+exports.updateTransaction = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { customer_name, note } = req.body;
+
+    const result = await db.query(
+      `UPDATE transactions
+       SET nama_pelanggan = COALESCE($1, nama_pelanggan),
+           catatan = COALESCE($2, catatan)
+       WHERE id = $3
+       RETURNING *`,
+      [customer_name, note, id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Transaksi tidak ditemukan.' });
+    }
+
+    const row = result.rows[0];
+    return res.json({
+      message: 'Catatan transaksi berhasil diperbarui.',
+      data: {
+        id: row.id.toString(),
+        invoice_number: row.kode_invoice,
+        customer_name: row.nama_pelanggan,
+        note: row.catatan || '',
+      },
+    });
+  } catch (error) {
+    console.error('Error in updateTransaction:', error);
+    return res.status(500).json({ message: 'Gagal memperbarui transaksi.', error: error.message });
+  }
+};
+
+exports.exportTransactions = async (req, res) => {
+  try {
+    const rawPeriod = String(req.query.period || 'ALL').toUpperCase().trim();
+    const { start_date: startDate, end_date: endDate } = req.query;
+
+    const allowedPeriods = ['ALL', 'TODAY', '7D', '30D'];
+    const period = allowedPeriods.includes(rawPeriod) ? rawPeriod : 'ALL';
+
+    let queryText = `
+      SELECT
+        t.id,
+        t.kode_invoice,
+        t.created_at,
+        t.nama_pelanggan,
+        u.nama_lengkap AS nama_kasir,
+        t.total_item,
+        t.total_harga,
+        t.metode_pembayaran,
+        t.uang_bayar,
+        t.kembalian,
+        COALESCE(t.catatan, '') AS catatan,
+        COALESCE(
+          (
+            SELECT STRING_AGG(pv.nama_produk || ' (' || ti.qty || 'x)', '; ' ORDER BY ti.id ASC)
+            FROM transaction_items ti
+            JOIN product_variants pv ON pv.id = ti.variant_id
+            WHERE ti.transaction_id = t.id
+          ),
+          ''
+        ) AS ringkasan_item
+      FROM transactions t
+      JOIN users u ON t.user_id = u.id
+      WHERE 1=1
+    `;
+    const params = [];
+
+    if (startDate || endDate) {
+      if (startDate) {
+        const parsedStart = new Date(startDate);
+        if (Number.isNaN(parsedStart.getTime())) {
+          return res.status(400).json({
+            success: false,
+            message: 'Format start_date tidak valid.',
+            data: null,
+          });
+        }
+        params.push(startDate);
+        queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date >= $${params.length}::date`;
+      }
+      if (endDate) {
+        const parsedEnd = new Date(endDate);
+        if (Number.isNaN(parsedEnd.getTime())) {
+          return res.status(400).json({
+            success: false,
+            message: 'Format end_date tidak valid.',
+            data: null,
+          });
+        }
+        params.push(endDate);
+        queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date <= $${params.length}::date`;
+      }
+    } else if (period === 'TODAY') {
+      queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date`;
+    } else if (period === '7D') {
+      queryText += ` AND t.created_at >= NOW() - INTERVAL '7 days'`;
+    } else if (period === '30D') {
+      queryText += ` AND t.created_at >= NOW() - INTERVAL '30 days'`;
+    }
+
+    queryText += ' ORDER BY t.created_at DESC';
+
+    const result = await db.query(queryText, params);
+
+    const transactions = result.rows.map((row) => ({
+      id: row.id.toString(),
+      kode_invoice: row.kode_invoice,
+      created_at: row.created_at,
+      nama_pelanggan: row.nama_pelanggan || 'Pelanggan Umum',
+      nama_kasir: row.nama_kasir || 'Kasir Toko',
+      total_item: Number(row.total_item || 0),
+      total_harga: parseFloat(row.total_harga || 0),
+      metode_pembayaran: row.metode_pembayaran || 'TUNAI',
+      uang_bayar: parseFloat(row.uang_bayar || 0),
+      kembalian: parseFloat(row.kembalian || 0),
+      catatan: row.catatan || '',
+      ringkasan_item: row.ringkasan_item || '',
+    }));
+
+    const totalOmzet = transactions.reduce((sum, tx) => sum + tx.total_harga, 0);
+    const totalItemTerjual = transactions.reduce((sum, tx) => sum + tx.total_item, 0);
+
+    return res.json({
+      success: true,
+      message: 'Data ekspor laporan penjualan berhasil diambil.',
+      data: {
+        period,
+        summary: {
+          total_transaksi: transactions.length,
+          total_omzet: totalOmzet,
+          total_item_terjual: totalItemTerjual,
+        },
+        transactions,
+      },
+    });
+  } catch (error) {
+    console.error('Error in exportTransactions:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Gagal mengekspor data laporan penjualan.',
+      data: null,
+    });
   }
 };

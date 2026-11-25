@@ -1,10 +1,11 @@
 const express = require('express');
 const router = express.Router();
-const aiController = require('../controllers/aiController');
-const { verifyToken } = require('../middleware/authMiddleware');
-
-router.get('/', verifyToken, aiController.getAiInsights);
-router.post('/generate', verifyToken, aiController.generateInsight);
-router.delete('/:id', verifyToken, aiController.deleteInsight);
-
+const controller = require('../controllers/aiController');
+const { verifyToken, requireOwner } = require('../middleware/authMiddleware');
+router.use(verifyToken, requireOwner);
+router.get('/', controller.getAiInsights);
+router.get('/:id', controller.getAiInsight);
+router.post('/generate', controller.generateInsight);
+router.put('/:id', controller.updateInsight);
+router.delete('/:id', controller.deleteInsight);
 module.exports = router;

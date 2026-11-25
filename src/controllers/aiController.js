@@ -1,150 +1,19 @@
 const db = require('../config/db');
-const ai = require('../config/gemini');
+const { generateStoreInsight, TYPES, PROVIDERS } = require('../config/gemini');
+const envelope = (success, message, data = null) => ({ success, message, data });
+const columns = 'id, user_id, tipe_insight, judul_insight, konteks_data_json, hasil_analisis_ai, catatan_owner, created_at';
+const mapRow = (r) => ({ id: String(r.id), userId: String(r.user_id), tipeInsight: r.tipe_insight, judulInsight: r.judul_insight, konteksDataJson: r.konteks_data_json, hasilAnalisisAi: r.hasil_analisis_ai, catatanOwner: r.catatan_owner, createdAt: r.created_at });
 
-exports.getAiInsights = async (req, res) => {
-  try {
-    const { q, type } = req.query;
-    let queryText = 'SELECT * FROM ai_insight_logs WHERE 1=1';
-    const params = [];
-
-    if (q) {
-      params.push(`%${q}%`);
-      queryText += ` AND (judul_insight ILIKE $${params.length} OR hasil_analisis_ai ILIKE $${params.length})`;
-    }
-
-    if (type) {
-      params.push(type);
-      queryText += ` AND tipe_insight = $${params.length}`;
-    }
-
-    queryText += ' ORDER BY created_at DESC';
-
-    const result = await db.query(queryText, params);
-    const mapped = result.rows.map((row) => ({
-      id: row.id.toString(),
-      title: row.judul_insight,
-      summary: row.hasil_analisis_ai,
-      recommended_action: row.catatan_owner || 'Segera lakukan restock pada varian produk dengan stok mendekati batas minimum.',
-      confidence_score: 0.94,
-      generated_at: row.created_at,
-    }));
-
-    return res.json(mapped);
-  } catch (error) {
-    console.error('Error in getAiInsights:', error);
-    return res.status(500).json({ message: 'Gagal memuat insight AI.', error: error.message });
-  }
-};
-
-exports.generateInsight = async (req, res) => {
-  try {
-    const { type } = req.body; // 'RESTOCK_PREDICTION' | 'BESTSELLER_TREND' | 'REVENUE_SUMMARY'
-    const insightType = type || 'RESTOCK_PREDICTION';
-    const userId = req.user ? req.user.id : 1;
-
-    // 1. Ambil konteks data riil dari PostgreSQL
-    const stockQuery = await db.query(`
-      SELECT pv.kode_sku, pv.nama_produk, pv.ukuran, pv.warna, pv.stok, pv.batas_stok_min, c.nama_kategori
-      FROM product_variants pv
-      LEFT JOIN categories c ON pv.category_id = c.id
-      ORDER BY pv.stok ASC
-      LIMIT 15
-    `);
-
-    const salesQuery = await db.query(`
-      SELECT pv.nama_produk, pv.ukuran, pv.warna, SUM(ti.qty) as total_terjual, SUM(ti.subtotal) as total_omzet
-      FROM transaction_items ti
-      JOIN product_variants pv ON ti.variant_id = pv.id
-      GROUP BY pv.nama_produk, pv.ukuran, pv.warna
-      ORDER BY total_terjual DESC
-      LIMIT 10
-    `);
-
-    const contextData = {
-      stokProduk: stockQuery.rows,
-      rekapPenjualan: salesQuery.rows,
-      tanggalAnalisis: new Date().toISOString(),
-    };
-
-    let title = 'Prediksi Kebutuhan Restock & Inventaris';
-    if (insightType === 'BESTSELLER_TREND') {
-      title = 'Analisis Tren Busana Terlaris';
-    } else if (insightType === 'REVENUE_SUMMARY') {
-      title = 'Ringkasan Kinerja Omzet & Penjualan';
-    }
-
-    // 2. Hubungi Google Gemini API (gemini-2.5-flash)
-    let aiNarrative = '';
-    let recommendedAction = 'Lakukan restock pakaian berstok tipis dan pertahankan ketersediaan ukuran favorit pelanggan.';
-
-    try {
-      const prompt = `
-        Anda adalah konsultan bisnis kecerdasan buatan untuk toko pakaian WearIQ POS.
-        Tipe Analisis: ${insightType}.
-        Berikut adalah data inventaris dan penjualan terbaru dari database PostgreSQL toko:
-        ${JSON.stringify(contextData, null, 2)}
-
-        Tolong buatkan analisis profesional dalam Bahasa Indonesia yang terdiri dari:
-        1. Ringkasan temuan utama (produk paling kritis stoknya atau yang paling laris).
-        2. Proyeksi penjualan dan risiko kehabisan stok.
-        3. Rekomendasi aksi taktis konkret bagi pemilik toko pakaian (Owner).
-        Tuliskan analisis dalam format yang rapi dan mudah dipahami dalam 2-3 paragraf.
-      `;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-      });
-
-      aiNarrative = response.text || '';
-    } catch (aiError) {
-      console.warn('Peringatan: Gagal memanggil Gemini API, menggunakan fallback analitik internal:', aiError.message);
-
-      // Fallback analitik berbasis rule jika API key offline atau limit habis
-      const lowStockItems = stockQuery.rows.filter((r) => r.stok <= r.batas_stok_min);
-      aiNarrative = `Berdasarkan pemindaian inventaris, terdapat ${lowStockItems.length} produk dengan stok kritis atau mendekati batas minimum. ` +
-        (lowStockItems.length > 0
-          ? `Produk yang membutuhkan perhatian darurat antara lain: ${lowStockItems.map((i) => `${i.nama_produk} (${i.ukuran}) sisa ${i.stok}`).join(', ')}.`
-          : 'Semua persediaan pakaian saat ini berada di atas batas aman minimum.') +
-        '\n\nRekomendasi: Segera hubungi pemasok konveksi untuk menambah stok varian terpopuler agar tidak kehilangan potensi omzet transaksi harian.';
-      recommendedAction = lowStockItems.length > 0
-        ? `Restock segera ${lowStockItems[0].nama_produk} (${lowStockItems[0].ukuran})`
-        : 'Pertahankan pasokan katalog produk saat ini.';
-    }
-
-    // 3. Simpan ke tabel ai_insight_logs
-    const insertResult = await db.query(
-      `INSERT INTO ai_insight_logs (user_id, tipe_insight, judul_insight, konteks_data_json, hasil_analisis_ai, catatan_owner)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING *`,
-      [userId, insightType, title, JSON.stringify(contextData), aiNarrative, recommendedAction]
-    );
-
-    const row = insertResult.rows[0];
-    return res.status(201).json({
-      id: row.id.toString(),
-      title: row.judul_insight,
-      summary: row.hasil_analisis_ai,
-      recommended_action: row.catatan_owner || recommendedAction,
-      confidence_score: 0.95,
-      generated_at: row.created_at,
-    });
-  } catch (error) {
-    console.error('Error in generateInsight:', error);
-    return res.status(500).json({ message: 'Gagal membuat analisis AI.', error: error.message });
-  }
-};
-
-exports.deleteInsight = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const result = await db.query('DELETE FROM ai_insight_logs WHERE id = $1 RETURNING id', [id]);
-    if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'Insight AI tidak ditemukan.' });
-    }
-    return res.json({ message: 'Insight AI berhasil dihapus.' });
-  } catch (error) {
-    console.error('Error in deleteInsight:', error);
-    return res.status(500).json({ message: 'Gagal menghapus insight AI.', error: error.message });
-  }
-};
+async function aggregate() {
+  const [summary, top, low] = await Promise.all([
+    db.query(`SELECT COALESCE(SUM(total_harga),0) AS total_pendapatan, COUNT(*)::int AS total_transaksi, COALESCE(SUM(total_item),0)::int AS total_item, COALESCE(AVG(total_harga),0) AS rata_rata_transaksi, COUNT(*) FILTER (WHERE metode_pembayaran='TUNAI')::int AS tunai, COUNT(*) FILTER (WHERE metode_pembayaran='QRIS')::int AS qris, COUNT(*) FILTER (WHERE metode_pembayaran='DEBIT')::int AS debit FROM transactions WHERE created_at >= NOW() - INTERVAL '30 days'`),
+    db.query(`SELECT pv.kode_sku, pv.nama_produk, pv.ukuran, pv.warna, SUM(ti.qty)::int AS total_terjual, SUM(ti.subtotal) AS total_omzet FROM transaction_items ti JOIN transactions t ON t.id=ti.transaction_id JOIN product_variants pv ON pv.id=ti.variant_id WHERE t.created_at >= NOW() - INTERVAL '30 days' GROUP BY pv.id ORDER BY total_terjual DESC LIMIT 10`),
+    db.query(`SELECT pv.kode_sku, pv.nama_produk, pv.ukuran, pv.warna, pv.stok, pv.batas_stok_min, COALESCE(SUM(ti.qty) FILTER (WHERE t.created_at >= NOW() - INTERVAL '30 days'),0)::int AS total_terjual FROM product_variants pv LEFT JOIN transaction_items ti ON ti.variant_id=pv.id LEFT JOIN transactions t ON t.id=ti.transaction_id WHERE pv.is_active=TRUE AND pv.stok <= pv.batas_stok_min GROUP BY pv.id ORDER BY pv.stok ASC`)
+  ]);
+  return { ringkasanOmzet: summary.rows[0], produkTerlaris: top.rows, stokKritis: low.rows, periode: '30 hari terakhir' };
+}
+exports.getAiInsights = async (req,res) => { try { const { search, q, tipe, type } = req.query; const params=[]; const where=[]; const term=search||q; if(term){params.push(`%${term}%`);where.push(`(judul_insight ILIKE $${params.length} OR tipe_insight ILIKE $${params.length} OR hasil_analisis_ai ILIKE $${params.length} OR COALESCE(catatan_owner,'') ILIKE $${params.length})`)} if(tipe||type){params.push(tipe||type);where.push(`tipe_insight=$${params.length}`)} const r=await db.query(`SELECT ${columns} FROM ai_insight_logs ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY created_at DESC`,params); return res.json(envelope(true,'Riwayat insight berhasil dimuat.',r.rows.map(mapRow))); } catch(e){return res.status(500).json(envelope(false,'Gagal memuat insight AI.'));} };
+exports.getAiInsight = async (req,res) => { try { const r=await db.query(`SELECT ${columns} FROM ai_insight_logs WHERE id=$1`,[req.params.id]); if(!r.rows.length)return res.status(404).json(envelope(false,'Insight AI tidak ditemukan.')); return res.json(envelope(true,'Detail insight berhasil dimuat.',mapRow(r.rows[0]))); } catch(e){return res.status(500).json(envelope(false,'Gagal memuat detail insight.'));} };
+exports.generateInsight = async (req,res) => { try { const type=req.body.tipe_insight||req.body.type; const provider=req.body.provider||'AUTO'; if(!TYPES.includes(type))return res.status(400).json(envelope(false,'Tipe insight tidak valid.')); if(!PROVIDERS.includes(provider))return res.status(400).json(envelope(false,'Provider AI tidak valid.')); const context=await aggregate(); const result=await generateStoreInsight(type,context,provider); const contextWithModel={...context,ai_provider_used:result.providerUsed,ai_model_used:result.modelUsed}; const title=type==='RESTOCK_PREDICTION'?'Prediksi Restock':type==='BESTSELLER_TREND'?'Tren Produk Terlaris':'Ringkasan Omzet 30 Hari'; const r=await db.query(`INSERT INTO ai_insight_logs (user_id,tipe_insight,judul_insight,konteks_data_json,hasil_analisis_ai) VALUES($1,$2,$3,$4,$5) RETURNING ${columns}`,[req.user.id,type,`${title} — ${new Date().toLocaleDateString('id-ID')}`,JSON.stringify(contextWithModel),result.text]); return res.status(201).json(envelope(true,'Analisis AI berhasil dibuat.',mapRow(r.rows[0]))); } catch(e){ console.error('[AI] Generate insight error:',e); return res.status(e.message.startsWith('Seluruh agent')||e.message.includes('API key')||e.message.includes('HTTP')?502:500).json(envelope(false,e.message||'Gagal membuat analisis AI.'));} };
+exports.updateInsight = async (req,res) => { try { const title=String(req.body.judul_insight||'').trim(); if(!title)return res.status(400).json(envelope(false,'Judul insight tidak boleh kosong.')); const r=await db.query(`UPDATE ai_insight_logs SET judul_insight=$1, catatan_owner=$2 WHERE id=$3 RETURNING ${columns}`,[title,req.body.catatan_owner||null,req.params.id]); if(!r.rows.length)return res.status(404).json(envelope(false,'Insight AI tidak ditemukan.')); return res.json(envelope(true,'Insight berhasil diperbarui.',mapRow(r.rows[0]))); } catch(e){return res.status(500).json(envelope(false,'Gagal memperbarui insight.'));} };
+exports.deleteInsight = async (req,res) => { try { const r=await db.query('DELETE FROM ai_insight_logs WHERE id=$1 RETURNING id',[req.params.id]); if(!r.rows.length)return res.status(404).json(envelope(false,'Insight AI tidak ditemukan.')); return res.json(envelope(true,'Insight AI berhasil dihapus.')); } catch(e){return res.status(500).json(envelope(false,'Gagal menghapus insight AI.'));} };
