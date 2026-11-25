@@ -7,6 +7,8 @@ const categoryRoutes = require('./routes/categoryRoutes');
 const productRoutes = require('./routes/productRoutes');
 const transactionRoutes = require('./routes/transactionRoutes');
 const aiRoutes = require('./routes/aiRoutes');
+const dashboardRoutes = require('./routes/dashboardRoutes');
+const userRoutes = require('./routes/userRoutes');
 
 const app = express();
 
@@ -22,9 +24,11 @@ app.use((req, res, next) => {
 
 // Routing API
 app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
 app.use('/api/categories', categoryRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/transactions', transactionRoutes);
+app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/ai-insights', aiRoutes);
 app.use('/api/ai', aiRoutes);
 
@@ -50,9 +54,13 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = parseInt(process.env.PORT || '8000', 10);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`====================================================`);
-  console.log(`🚀 WearIQ POS Server aktif pada: http://localhost:${PORT}`);
-  console.log(`📱 Alamat untuk Android Emulator: http://10.0.2.2:${PORT}/api/`);
-  console.log(`====================================================`);
+const db = require('./config/db');
+
+db.ensureSchema().finally(() => {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`====================================================`);
+    console.log(`🚀 WearIQ POS Server aktif pada: http://localhost:${PORT}`);
+    console.log(`📱 Alamat untuk Android Emulator: http://10.0.2.2:${PORT}/api/`);
+    console.log(`====================================================`);
+  });
 });

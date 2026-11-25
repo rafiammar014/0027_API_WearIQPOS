@@ -61,7 +61,9 @@ async function setup() {
 
     console.log(`Mengeksekusi berkas init.sql...`);
     await appClient.query(sqlContent);
-    console.log(`✅ Semua tabel dan data awal berhasil dibuat di database '${targetDb}'!`);
+    await appClient.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;');
+    await appClient.query('ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;');
+    console.log(`✅ Semua tabel, kolom migrasi, dan data awal berhasil disiapkan di database '${targetDb}'!`);
   } catch (err) {
     console.error('❌ Gagal mengeksekusi init.sql:', err.message);
     process.exit(1);
