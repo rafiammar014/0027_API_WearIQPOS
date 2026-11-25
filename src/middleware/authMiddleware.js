@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
-const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || 'weariq_pos_super_secret_jwt_access_token_key_2026';
+const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET || 'weariq_pos_super_secret_jwt_access_token_key_2026';
 
 const verifyToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
@@ -19,14 +19,22 @@ const verifyToken = (req, res, next) => {
   }
 };
 
-const requireOwner = (req, res, next) => {
-  if (!req.user || req.user.role !== 'OWNER') {
-    return res.status(403).json({ message: 'Akses ditolak. Fitur ini hanya diperuntukkan bagi Owner.' });
+const requireRole = (allowedRoles = []) => (req, res, next) => {
+  const userRole = req.user?.role?.toUpperCase();
+  const normalizedAllowed = allowedRoles.map((r) => String(r).toUpperCase());
+  if (!userRole || !normalizedAllowed.includes(userRole)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Akses ditolak. Fitur ini hanya diperuntukkan bagi Owner.',
+    });
   }
   next();
 };
 
+const requireOwner = requireRole(['OWNER']);
+
 module.exports = {
   verifyToken,
   requireOwner,
+  requireRole,
 };
