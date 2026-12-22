@@ -10,6 +10,15 @@ const GEMINI_FALLBACK_MODELS = [
   'gemini-3.8-flash',
 ];
 
+class AiProviderError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.name = 'AiProviderError';
+    this.status = status;
+    this.isAiProviderError = true;
+  }
+}
+
 const clean = (text) =>
   String(text || '')
     .replace(/```[\s\S]*?```/g, (v) => v.replace(/```/g, ''))
@@ -19,10 +28,24 @@ const clean = (text) =>
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
+const summarizeVendorError = (raw) => {
+  if (!raw) return 'tanpa detail';
+  try {
+    const parsed = JSON.parse(raw);
+    const msg = parsed?.error?.message || parsed?.message;
+    if (typeof msg === 'string' && msg.trim()) {
+      return msg.trim().slice(0, 160);
+    }
+  } catch (_) {
+    // Abaikan jika bukan JSON
+  }
+  return String(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+};
+
 const config = {
   GEMINI_1: {
     key: 'GEMINI_API_KEY',
-    model: (process.env.GEMINI_MODEL || 'gemini-3.5-flash').trim(),
+    model: (process.env.GEMINI_MODEL_1 || process.env.GEMINI_MODEL || 'gemini-3.5-flash').trim(),
     url: (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
   },
   GEMINI_2: {
@@ -61,26 +84,33 @@ async function callSingleModel(name, model, apiKey, type, data) {
     body = { contents: [{ parts: [{ text: prompt }] }] };
   }
 
-  const response = await fetch(agent.url(model), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(22000),
-  });
+  let response;
+  try {
+    response = await fetch(agent.url(model), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(22000),
+    });
+  } catch (networkErr) {
+    throw new AiProviderError(
+      networkErr?.name === 'TimeoutError' || networkErr?.name === 'AbortError'
+        ? 'timeout'
+        : `gangguan jaringan (${networkErr?.name || 'Error'})`
+    );
+  }
 
   const raw = await response.text();
   if (!response.ok) {
-    console.error(`[AI] ${name} (${model}) HTTP ${response.status}:`, raw);
-    const err = new Error(`HTTP ${response.status}`);
-    err.status = response.status;
-    throw err;
+    console.error(`[AI] ${name} (${model}) HTTP ${response.status}: ${summarizeVendorError(raw)}`);
+    throw new AiProviderError(`HTTP ${response.status}`, response.status);
   }
 
   let json;
   try {
     json = JSON.parse(raw);
   } catch (_) {
-    throw new Error('respons bukan JSON');
+    throw new AiProviderError('respons bukan JSON');
   }
 
   const text =
@@ -89,20 +119,24 @@ async function callSingleModel(name, model, apiKey, type, data) {
       : json.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('\n');
 
   const cleaned = clean(text);
-  if (!cleaned) throw new Error('hasil kosong');
+  if (!cleaned) {
+    throw new AiProviderError('hasil kosong');
+  }
   return { text: cleaned, providerUsed: name, modelUsed: model };
 }
 
 async function callAgent(name, type, data) {
   const agent = config[name];
   const apiKey = (process.env[agent.key] || '').trim();
-  if (!apiKey) throw new Error(`${agent.key} belum dikonfigurasi.`);
+  if (!apiKey) {
+    throw new AiProviderError(`${agent.key} belum dikonfigurasi.`);
+  }
 
   if (name === 'OPENAI') {
     return callSingleModel(name, agent.model, apiKey, type, data);
   }
 
-  // Untuk agent Gemini, coba model utama terlebih dahulu, lalu fallback jika 503/404/timeout
+  // Untuk agent Gemini, coba model utama terlebih dahulu, lalu fallback jika 503/404/429/timeout
   const modelsToTry = [agent.model, ...GEMINI_FALLBACK_MODELS.filter((m) => m !== agent.model)];
   let lastError;
 
@@ -115,8 +149,7 @@ async function callAgent(name, type, data) {
         error.status === 503 ||
         error.status === 404 ||
         error.status === 429 ||
-        error.name === 'TimeoutError' ||
-        error.name === 'AbortError';
+        error.message === 'timeout';
 
       if (!isRetryable) {
         throw error;
@@ -125,7 +158,7 @@ async function callAgent(name, type, data) {
     }
   }
 
-  throw lastError || new Error(`Semua model ${name} gagal`);
+  throw lastError || new AiProviderError(`Semua model ${name} gagal`);
 }
 
 async function generateStoreInsight(type, contextData, provider = 'AUTO') {
@@ -151,7 +184,7 @@ async function generateStoreInsight(type, contextData, provider = 'AUTO') {
     }
   }
 
-  throw new Error(`Seluruh agent AI gagal: ${failures.join('; ')}`);
+  throw new AiProviderError(`Seluruh agent AI gagal: ${failures.join('; ')}`);
 }
 
-module.exports = { generateStoreInsight, TYPES, PROVIDERS };
+module.exports = { generateStoreInsight, AiProviderError, TYPES, PROVIDERS };

@@ -2,13 +2,13 @@ const db = require('../config/db');
 
 exports.getDashboardSummary = async (req, res) => {
   try {
-    // 1. Omzet & jumlah transaksi hari ini
+    // 1. Omzet & jumlah transaksi hari ini (WIB / Asia/Jakarta)
     const todayResult = await db.query(
       `SELECT
          COALESCE(SUM(total_harga), 0) AS today_revenue,
          COUNT(*)::int AS today_tx_count
        FROM transactions
-       WHERE DATE(created_at AT TIME ZONE 'Asia/Jakarta') = CURRENT_DATE AT TIME ZONE 'Asia/Jakarta'`
+       WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date`
     );
     const todayRevenue = parseFloat(todayResult.rows[0].today_revenue);
     const todayTxCount = todayResult.rows[0].today_tx_count;
@@ -49,11 +49,11 @@ exports.getDashboardSummary = async (req, res) => {
       created_at: row.created_at,
     }));
 
-    // 5. Omzet kemarin (untuk persentase tren)
+    // 5. Omzet kemarin WIB (untuk persentase tren)
     const yesterdayResult = await db.query(
       `SELECT COALESCE(SUM(total_harga), 0) AS yesterday_revenue
        FROM transactions
-       WHERE DATE(created_at AT TIME ZONE 'Asia/Jakarta') = (CURRENT_DATE AT TIME ZONE 'Asia/Jakarta') - INTERVAL '1 day'`
+       WHERE (created_at AT TIME ZONE 'Asia/Jakarta')::date = ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date - 1)`
     );
     const yesterdayRevenue = parseFloat(yesterdayResult.rows[0].yesterday_revenue);
     let trendPercent = 0;
@@ -73,6 +73,6 @@ exports.getDashboardSummary = async (req, res) => {
     });
   } catch (error) {
     console.error('Error in getDashboardSummary:', error);
-    return res.status(500).json({ message: 'Gagal memuat ringkasan dashboard.', error: error.message });
+    return res.status(500).json({ message: 'Gagal memuat ringkasan dashboard.' });
   }
 };
