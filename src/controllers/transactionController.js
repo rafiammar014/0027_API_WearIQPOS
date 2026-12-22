@@ -1,4 +1,18 @@
 const db = require('../config/db');
+const {
+  VALID_PAYMENT_METHODS,
+  roundMoney,
+  parsePositiveInt,
+  parseNonNegativeNumber,
+} = require('../utils/validators');
+
+const safeRollback = async (client) => {
+  try {
+    await client.query('ROLLBACK');
+  } catch (_) {
+    // Abaikan error rollback jika transaksi sudah tidak aktif
+  }
+};
 
 exports.getTransactions = async (req, res) => {
   try {
@@ -19,134 +33,215 @@ exports.getTransactions = async (req, res) => {
     queryText += ' ORDER BY t.created_at DESC';
 
     const txResult = await db.query(queryText, params);
-    const transactions = [];
+    const txIds = txResult.rows.map((row) => row.id);
+    const itemsByTx = new Map();
 
-    for (const row of txResult.rows) {
+    if (txIds.length > 0) {
       const itemsResult = await db.query(
         `SELECT ti.*, pv.nama_produk
          FROM transaction_items ti
          JOIN product_variants pv ON ti.variant_id = pv.id
-         WHERE ti.transaction_id = $1`,
-        [row.id]
+         WHERE ti.transaction_id = ANY($1::int[])
+         ORDER BY ti.id ASC`,
+        [txIds]
       );
 
-      const items = itemsResult.rows.map((item) => ({
-        variant_id: item.variant_id.toString(),
-        product_name: item.nama_produk,
-        quantity: item.qty,
-        unit_price: parseFloat(item.harga_satuan),
-        subtotal: parseFloat(item.subtotal),
-      }));
-
-      transactions.push({
-        id: row.id.toString(),
-        invoice_number: row.kode_invoice,
-        cashier_id: row.user_id.toString(),
-        cashier_name: row.cashier_name,
-        customer_name: row.nama_pelanggan,
-        total_amount: parseFloat(row.total_harga),
-        payment_method: row.metode_pembayaran,
-        amount_paid: parseFloat(row.uang_bayar || 0),
-        change: parseFloat(row.kembalian || 0),
-        note: row.catatan || '',
-        created_at: row.created_at,
-        items,
-      });
+      for (const item of itemsResult.rows) {
+        const list = itemsByTx.get(item.transaction_id) || [];
+        list.push({
+          variant_id: item.variant_id.toString(),
+          product_name: item.nama_produk,
+          quantity: item.qty,
+          unit_price: parseFloat(item.harga_satuan),
+          subtotal: parseFloat(item.subtotal),
+        });
+        itemsByTx.set(item.transaction_id, list);
+      }
     }
+
+    const transactions = txResult.rows.map((row) => ({
+      id: row.id.toString(),
+      invoice_number: row.kode_invoice,
+      cashier_id: row.user_id.toString(),
+      cashier_name: row.cashier_name,
+      customer_name: row.nama_pelanggan,
+      total_amount: parseFloat(row.total_harga),
+      payment_method: row.metode_pembayaran,
+      amount_paid: parseFloat(row.uang_bayar || 0),
+      change: parseFloat(row.kembalian || 0),
+      note: row.catatan || '',
+      created_at: row.created_at,
+      items: itemsByTx.get(row.id) || [],
+    }));
 
     return res.json(transactions);
   } catch (error) {
     console.error('Error in getTransactions:', error);
-    return res.status(500).json({ message: 'Gagal memuat transaksi.', error: error.message });
+    return res.status(500).json({ message: 'Gagal memuat transaksi.' });
   }
 };
 
 exports.createTransaction = async (req, res) => {
+  const body = req.body || {};
+  const {
+    customer_name,
+    payment_method,
+    amount_paid,
+    note,
+    items,
+  } = body;
+
+  // Selalu gunakan identitas kasir dari token JWT (abaikan cashier_id & invoice_number dari body)
+  const userId = parsePositiveInt(req.user?.id);
+  if (!userId) {
+    return res.status(401).json({ message: 'Sesi pengguna tidak valid.' });
+  }
+
+  const payMethod = String(payment_method || 'TUNAI').trim().toUpperCase();
+  if (!VALID_PAYMENT_METHODS.includes(payMethod)) {
+    return res.status(400).json({
+      message: 'Metode pembayaran hanya boleh TUNAI, QRIS, atau DEBIT.',
+    });
+  }
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ message: 'Keranjang belanja tidak boleh kosong.' });
+  }
+
+  // Validasi dan gabungkan kuantitas untuk variant_id duplikat sebelum mengunci baris DB
+  const aggregatedMap = new Map();
+  for (const rawItem of items) {
+    const variantId = parsePositiveInt(rawItem?.variant_id);
+    const qty = parsePositiveInt(rawItem?.quantity);
+
+    if (!variantId) {
+      return res.status(400).json({ message: 'ID varian produk pada keranjang tidak valid.' });
+    }
+    if (!qty) {
+      return res.status(400).json({ message: 'Kuantitas setiap item harus berupa bilangan bulat lebih dari 0.' });
+    }
+
+    aggregatedMap.set(variantId, (aggregatedMap.get(variantId) || 0) + qty);
+  }
+
+  // Validasi awal uang_bayar untuk TUNAI bila dikirimkan
+  let parsedPaidInput = null;
+  if (payMethod === 'TUNAI') {
+    if (amount_paid === undefined || amount_paid === null || amount_paid === '') {
+      return res.status(400).json({ message: 'Nominal uang bayar wajib diisi untuk metode TUNAI.' });
+    }
+    parsedPaidInput = parseNonNegativeNumber(amount_paid);
+    if (parsedPaidInput === null) {
+      return res.status(400).json({ message: 'Nominal uang bayar harus berupa angka >= 0.' });
+    }
+  }
+
+  // Urutkan berdasarkan variant_id ASC untuk mencegah deadlock antar transaksi paralel
+  const sortedItems = Array.from(aggregatedMap.entries())
+    .map(([variant_id, quantity]) => ({ variant_id, quantity }))
+    .sort((a, b) => a.variant_id - b.variant_id);
+
   const client = await db.pool.connect();
   try {
-    const {
-      invoice_number,
-      cashier_id,
-      customer_name,
-      total_amount,
-      payment_method,
-      amount_paid,
-      change,
-      note,
-      items,
-    } = req.body;
-
-    const userId = cashier_id || (req.user ? req.user.id : 1);
-    const payMethod = payment_method || 'TUNAI';
-
-    if (!items || items.length === 0) {
-      return res.status(400).json({ message: 'Keranjang belanja tidak boleh kosong.' });
-    }
-
-    // Mulai transaksi atomik PostgreSQL
     await client.query('BEGIN');
 
-    // Format invoice seragam: INV-YYYYMMDD-XXX (3 digit urutan harian berdasarkan tanggal WIB)
-    let invNumber = invoice_number && /^INV-\d{8}-\d{3,}$/.test(String(invoice_number))
-      ? String(invoice_number)
-      : null;
-
-    if (!invNumber) {
-      const wibDate = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Jakarta',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(new Date()); // YYYY-MM-DD
-      const datePart = wibDate.replace(/-/g, '');
-      const seqRes = await client.query(
-        `SELECT COALESCE(MAX(
-           CASE
-             WHEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$') IS NOT NULL
-             THEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$')::int
-             ELSE 0
-           END
-         ), 0) AS max_seq
-         FROM transactions
-         WHERE kode_invoice LIKE $1`,
-        [`INV-${datePart}-%`]
-      );
-      const nextSeq = Number(seqRes.rows[0]?.max_seq || 0) + 1;
-      invNumber = `INV-${datePart}-${String(nextSeq).padStart(3, '0')}`;
-    }
-
-    // 1. Validasi stok untuk setiap item
+    // 1. Kunci baris produk (FOR UPDATE), pastikan aktif & stok mencukupi, lalu ambil harga_jual dari DB
+    const verifiedItems = [];
     let calculatedTotal = 0;
     let totalItemsCount = 0;
 
-    for (const item of items) {
+    for (const item of sortedItems) {
       const variantRes = await client.query(
-        'SELECT stok, nama_produk FROM product_variants WHERE id = $1 FOR UPDATE',
+        'SELECT id, nama_produk, harga_jual, stok, is_active FROM product_variants WHERE id = $1 FOR UPDATE',
         [item.variant_id]
       );
 
-      if (variantRes.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ message: `Produk ID ${item.variant_id} tidak ditemukan.` });
+      if (variantRes.rows.length === 0 || variantRes.rows[0].is_active === false) {
+        await safeRollback(client);
+        return res.status(404).json({ message: `Produk ID ${item.variant_id} tidak ditemukan atau sudah diarsipkan.` });
       }
 
       const variant = variantRes.rows[0];
-      if (variant.stok < item.quantity) {
-        await client.query('ROLLBACK');
+      const currentStock = parseInt(variant.stok, 10);
+      if (currentStock < item.quantity) {
+        await safeRollback(client);
         return res.status(409).json({
-          message: `Stok "${variant.nama_produk}" tidak mencukupi (sisa: ${variant.stok}, dipesan: ${item.quantity}).`,
+          message: `Stok "${variant.nama_produk}" tidak mencukupi (sisa: ${currentStock}, dipesan: ${item.quantity}).`,
         });
       }
 
-      calculatedTotal += item.unit_price * item.quantity;
+      const unitPrice = roundMoney(parseFloat(variant.harga_jual));
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        await safeRollback(client);
+        return res.status(409).json({
+          message: `Harga produk "${variant.nama_produk}" tidak valid di database.`,
+        });
+      }
+
+      const subtotal = roundMoney(unitPrice * item.quantity);
+      calculatedTotal = roundMoney(calculatedTotal + subtotal);
       totalItemsCount += item.quantity;
+
+      verifiedItems.push({
+        variant_id: variant.id,
+        product_name: variant.nama_produk,
+        quantity: item.quantity,
+        unit_price: unitPrice,
+        subtotal,
+      });
     }
 
-    const finalTotal = total_amount !== undefined ? total_amount : calculatedTotal;
-    const finalPaid = amount_paid !== undefined ? amount_paid : finalTotal;
-    const finalChange = change !== undefined ? change : (finalPaid - finalTotal);
+    // 2. Hitung uang_bayar & kembalian di server
+    let finalPaid;
+    let finalChange;
+    if (payMethod === 'TUNAI') {
+      finalPaid = roundMoney(parsedPaidInput);
+      if (finalPaid < calculatedTotal) {
+        await safeRollback(client);
+        return res.status(400).json({
+          message: 'Uang bayar kurang dari total belanja.',
+        });
+      }
+      finalChange = roundMoney(finalPaid - calculatedTotal);
+    } else {
+      finalPaid = calculatedTotal;
+      finalChange = 0;
+    }
 
-    // 2. Simpan ke tabel transactions
+    // 3. Buat nomor invoice unik harian WIB secara aman terhadap race condition (advisory lock per tanggal)
+    const wibDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date()); // YYYY-MM-DD
+    const datePart = wibDate.replace(/-/g, '');
+
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`weariq_invoice_${datePart}`]);
+
+    const seqRes = await client.query(
+      `SELECT COALESCE(MAX(
+         CASE
+           WHEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$') IS NOT NULL
+           THEN SUBSTRING(kode_invoice FROM '^INV-[0-9]{8}-([0-9]+)$')::int
+           ELSE 0
+         END
+       ), 0) AS max_seq
+       FROM transactions
+       WHERE kode_invoice LIKE $1`,
+      [`INV-${datePart}-%`]
+    );
+    const nextSeq = Number(seqRes.rows[0]?.max_seq || 0) + 1;
+    const invNumber = `INV-${datePart}-${String(nextSeq).padStart(3, '0')}`;
+
+    const cleanCustomer =
+      typeof customer_name === 'string' && customer_name.trim()
+        ? customer_name.trim()
+        : 'Pelanggan Umum';
+    const cleanNote =
+      typeof note === 'string' && note.trim() ? note.trim() : null;
+
+    // 4. Simpan ke tabel transactions
     const txInsert = await client.query(
       `INSERT INTO transactions
        (kode_invoice, user_id, nama_pelanggan, total_item, total_harga, metode_pembayaran, uang_bayar, kembalian, catatan)
@@ -155,27 +250,25 @@ exports.createTransaction = async (req, res) => {
       [
         invNumber,
         userId,
-        customer_name || 'Pelanggan Umum',
+        cleanCustomer,
         totalItemsCount,
-        finalTotal,
+        calculatedTotal,
         payMethod,
         finalPaid,
         finalChange,
-        note || null,
+        cleanNote,
       ]
     );
 
     const newTx = txInsert.rows[0];
 
-    // 3. Simpan item transaksi dan potong stok atomik
+    // 5. Simpan item transaksi dan potong stok atomik
     const savedItems = [];
-    for (const item of items) {
-      const itemSubtotal = item.subtotal || (item.unit_price * item.quantity);
-
+    for (const item of verifiedItems) {
       await client.query(
         `INSERT INTO transaction_items (transaction_id, variant_id, qty, harga_satuan, subtotal)
          VALUES ($1, $2, $3, $4, $5)`,
-        [newTx.id, item.variant_id, item.quantity, item.unit_price, itemSubtotal]
+        [newTx.id, item.variant_id, item.quantity, item.unit_price, item.subtotal]
       );
 
       await client.query(
@@ -188,7 +281,7 @@ exports.createTransaction = async (req, res) => {
         product_name: item.product_name,
         quantity: item.quantity,
         unit_price: item.unit_price,
-        subtotal: itemSubtotal,
+        subtotal: item.subtotal,
       });
     }
 
@@ -198,7 +291,7 @@ exports.createTransaction = async (req, res) => {
       id: newTx.id.toString(),
       invoice_number: newTx.kode_invoice,
       cashier_id: newTx.user_id.toString(),
-      cashier_name: req.user ? req.user.nama_lengkap : 'Kasir',
+      cashier_name: req.user?.nama_lengkap || req.user?.name || 'Kasir',
       customer_name: newTx.nama_pelanggan,
       total_amount: parseFloat(newTx.total_harga),
       payment_method: newTx.metode_pembayaran,
@@ -209,33 +302,44 @@ exports.createTransaction = async (req, res) => {
       items: savedItems,
     });
   } catch (error) {
-    await client.query('ROLLBACK');
+    await safeRollback(client);
+    if (error.code === '23505') {
+      return res.status(409).json({ message: 'Nomor invoice konflik. Silakan ulangi transaksi.' });
+    }
     console.error('Error in createTransaction:', error);
-    return res.status(500).json({ message: 'Gagal memproses transaksi kasir.', error: error.message });
+    return res.status(500).json({ message: 'Gagal memproses transaksi kasir.' });
   } finally {
     client.release();
   }
 };
 
 exports.deleteTransaction = async (req, res) => {
+  const txId = parsePositiveInt(req.params.id);
+  if (!txId) {
+    return res.status(400).json({ message: 'ID transaksi tidak valid.' });
+  }
+
   const client = await db.pool.connect();
   try {
-    const { id } = req.params;
-
     await client.query('BEGIN');
 
-    // Ambil item transaksi untuk mengembalikan stok
-    const itemsRes = await client.query(
-      'SELECT variant_id, qty FROM transaction_items WHERE transaction_id = $1',
-      [id]
+    // Kunci baris transaksi terlebih dahulu untuk mencegah double restock saat DELETE paralel
+    const txRes = await client.query(
+      'SELECT id FROM transactions WHERE id = $1 FOR UPDATE',
+      [txId]
     );
 
-    if (itemsRes.rows.length === 0) {
-      await client.query('ROLLBACK');
+    if (txRes.rows.length === 0) {
+      await safeRollback(client);
       return res.status(404).json({ message: 'Transaksi tidak ditemukan.' });
     }
 
-    // Kembalikan stok produk
+    // Ambil item transaksi terurut variant_id ASC untuk mencegah deadlock saat mengembalikan stok
+    const itemsRes = await client.query(
+      'SELECT variant_id, qty FROM transaction_items WHERE transaction_id = $1 ORDER BY variant_id ASC',
+      [txId]
+    );
+
     for (const item of itemsRes.rows) {
       await client.query(
         'UPDATE product_variants SET stok = stok + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
@@ -244,14 +348,14 @@ exports.deleteTransaction = async (req, res) => {
     }
 
     // Hapus transaksi (item akan terhapus otomatis via ON DELETE CASCADE)
-    await client.query('DELETE FROM transactions WHERE id = $1', [id]);
+    await client.query('DELETE FROM transactions WHERE id = $1', [txId]);
 
     await client.query('COMMIT');
     return res.json({ message: 'Transaksi berhasil dibatalkan dan stok dikembalikan.' });
   } catch (error) {
-    await client.query('ROLLBACK');
+    await safeRollback(client);
     console.error('Error in deleteTransaction:', error);
-    return res.status(500).json({ message: 'Gagal membatalkan transaksi.', error: error.message });
+    return res.status(500).json({ message: 'Gagal membatalkan transaksi.' });
   } finally {
     client.release();
   }
@@ -259,8 +363,12 @@ exports.deleteTransaction = async (req, res) => {
 
 exports.updateTransaction = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { customer_name, note } = req.body;
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
+      return res.status(400).json({ message: 'ID transaksi tidak valid.' });
+    }
+
+    const { customer_name, note } = req.body || {};
 
     const result = await db.query(
       `UPDATE transactions
@@ -287,7 +395,7 @@ exports.updateTransaction = async (req, res) => {
     });
   } catch (error) {
     console.error('Error in updateTransaction:', error);
-    return res.status(500).json({ message: 'Gagal memperbarui transaksi.', error: error.message });
+    return res.status(500).json({ message: 'Gagal memperbarui transaksi.' });
   }
 };
 
@@ -355,9 +463,9 @@ exports.exportTransactions = async (req, res) => {
     } else if (period === 'TODAY') {
       queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date`;
     } else if (period === '7D') {
-      queryText += ` AND t.created_at >= NOW() - INTERVAL '7 days'`;
+      queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date >= ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date - 6)`;
     } else if (period === '30D') {
-      queryText += ` AND t.created_at >= NOW() - INTERVAL '30 days'`;
+      queryText += ` AND (t.created_at AT TIME ZONE 'Asia/Jakarta')::date >= ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date - 29)`;
     }
 
     queryText += ' ORDER BY t.created_at DESC';
