@@ -1,8 +1,8 @@
 const db = require('../config/db');
 const bcrypt = require('bcryptjs');
+const { EMAIL_PATTERN, parsePositiveInt } = require('../utils/validators');
 
 const roles = ['OWNER', 'KASIR'];
-const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const publicColumns = 'id, nama_lengkap, username, email, role, is_active, created_at';
 
 const envelope = (success, message, data = null) => ({ success, message, data });
@@ -29,17 +29,26 @@ function validate(payload, partial = false) {
   }
   if (payload.username !== undefined) {
     const uname = normalize(payload.username);
-    if (!uname || uname.length < 3) return 'Username minimal 3 karakter.';
-    if (/\s/.test(uname)) return 'Username tidak boleh mengandung spasi.';
+    if (typeof uname !== 'string' || !uname || uname.length < 3) {
+      return 'Username minimal 3 karakter.';
+    }
+    if (/\s/.test(uname)) {
+      return 'Username tidak boleh mengandung spasi.';
+    }
   }
-  if (payload.email !== undefined && !emailPattern.test(normalize(payload.email))) {
-    return 'Format email tidak valid.';
+  if (payload.email !== undefined) {
+    const email = normalize(payload.email);
+    if (typeof email !== 'string' || !EMAIL_PATTERN.test(email)) {
+      return 'Format email tidak valid.';
+    }
   }
   if (payload.role !== undefined && !roles.includes(payload.role)) {
     return 'Role hanya boleh OWNER atau KASIR.';
   }
-  if (payload.password !== undefined && payload.password !== null && payload.password !== '' && payload.password.length < 6) {
-    return 'Password minimal 6 karakter.';
+  if (payload.password !== undefined && payload.password !== null && payload.password !== '') {
+    if (typeof payload.password !== 'string' || payload.password.length < 6) {
+      return 'Password minimal 6 karakter.';
+    }
   }
   if (payload.is_active !== undefined && typeof payload.is_active !== 'boolean') {
     return 'Status aktif harus berupa boolean.';
@@ -53,7 +62,7 @@ exports.getUsers = async (req, res) => {
     const params = [];
     const where = [];
     if (include_inactive !== 'true') where.push('COALESCE(is_active, TRUE) = TRUE');
-    if (search && search.trim()) {
+    if (typeof search === 'string' && search.trim()) {
       params.push(`%${search.trim()}%`);
       where.push(`(nama_lengkap ILIKE $${params.length} OR username ILIKE $${params.length} OR email ILIKE $${params.length})`);
     }
@@ -68,15 +77,15 @@ exports.getUsers = async (req, res) => {
     return res.json(envelope(true, 'Daftar pengguna berhasil dimuat.', result.rows.map(mapUserRow)));
   } catch (error) {
     console.error('[Users] Error in getUsers:', error);
-    return res.status(500).json(envelope(false, `Gagal memuat daftar pengguna: ${error.message}`));
+    return res.status(500).json(envelope(false, 'Gagal memuat daftar pengguna.'));
   }
 };
 
 exports.createUser = async (req, res) => {
   try {
-    const body = { ...req.body };
+    const body = { ...(req.body || {}) };
     const validation = validate(body);
-    if (validation || !body.password || body.password.length < 6) {
+    if (validation || typeof body.password !== 'string' || body.password.length < 6) {
       return res.status(400).json(envelope(false, validation || 'Password wajib diisi dan minimal 6 karakter.'));
     }
     const cleanUsername = body.username.trim();
@@ -99,17 +108,17 @@ exports.createUser = async (req, res) => {
       return res.status(409).json(envelope(false, 'Username atau email sudah terdaftar.'));
     }
     console.error('[Users] Error in createUser:', error);
-    return res.status(500).json(envelope(false, `Gagal menambahkan staf: ${error.message}`));
+    return res.status(500).json(envelope(false, 'Gagal menambahkan staf.'));
   }
 };
 
 exports.updateUser = async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (Number.isNaN(id)) {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
       return res.status(400).json(envelope(false, 'ID pengguna tidak valid.'));
     }
-    const body = { ...req.body };
+    const body = { ...(req.body || {}) };
     const validation = validate(body, true);
     if (validation) return res.status(400).json(envelope(false, validation));
     if (String(req.user.id) === String(id) && (body.is_active === false || body.role === 'KASIR')) {
@@ -128,10 +137,14 @@ exports.updateUser = async (req, res) => {
     if (duplicate.rows.length) {
       return res.status(409).json(envelope(false, 'Username atau email sudah digunakan pengguna lain.'));
     }
-    const hash = body.password ? await bcrypt.hash(body.password, 10) : user.password_hash;
+    const hash = typeof body.password === 'string' && body.password
+      ? await bcrypt.hash(body.password, 10)
+      : user.password_hash;
+    const nextIsActive = body.is_active ?? user.is_active;
+    const nextRefreshToken = nextIsActive === false ? null : user.refresh_token;
     const result = await db.query(
-      `UPDATE users SET nama_lengkap=$1, username=$2, email=$3, role=$4, is_active=$5, password_hash=$6 WHERE id=$7 RETURNING ${publicColumns}`,
-      [fullName, username, email, body.role ?? user.role, body.is_active ?? user.is_active, hash, id]
+      `UPDATE users SET nama_lengkap=$1, username=$2, email=$3, role=$4, is_active=$5, password_hash=$6, refresh_token=$7 WHERE id=$8 RETURNING ${publicColumns}`,
+      [fullName, username, email, body.role ?? user.role, nextIsActive, hash, nextRefreshToken, id]
     );
     return res.json(envelope(true, 'Data staf berhasil diperbarui.', mapUserRow(result.rows[0])));
   } catch (error) {
@@ -139,14 +152,14 @@ exports.updateUser = async (req, res) => {
       return res.status(409).json(envelope(false, 'Username atau email sudah digunakan pengguna lain.'));
     }
     console.error('[Users] Error in updateUser:', error);
-    return res.status(500).json(envelope(false, `Gagal memperbarui staf: ${error.message}`));
+    return res.status(500).json(envelope(false, 'Gagal memperbarui staf.'));
   }
 };
 
 exports.deleteUser = async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (Number.isNaN(id)) {
+    const id = parsePositiveInt(req.params.id);
+    if (!id) {
       return res.status(400).json(envelope(false, 'ID pengguna tidak valid.'));
     }
     if (String(req.user.id) === String(id)) {
@@ -166,6 +179,6 @@ exports.deleteUser = async (req, res) => {
     return res.json(envelope(true, 'Akun staf berhasil dihapus.'));
   } catch (error) {
     console.error('[Users] Error in deleteUser:', error);
-    return res.status(500).json(envelope(false, `Gagal menghapus staf: ${error.message}`));
+    return res.status(500).json(envelope(false, 'Gagal menghapus staf.'));
   }
 };

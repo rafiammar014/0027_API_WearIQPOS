@@ -4,28 +4,28 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 require('dotenv').config();
 
-const ACCESS_SECRET =
-  process.env.JWT_ACCESS_SECRET ||
-  process.env.JWT_SECRET ||
-  'weariq_pos_super_secret_jwt_access_token_key_2026';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const REFRESH_SECRET =
-  process.env.JWT_REFRESH_SECRET ||
-  process.env.JWT_ACCESS_SECRET ||
-  process.env.JWT_SECRET ||
-  'weariq_pos_super_secret_jwt_refresh_token_key_2026';
+const getAccessSecret = () => (process.env.JWT_ACCESS_SECRET || '').trim();
+const getRefreshSecret = () => (process.env.JWT_REFRESH_SECRET || '').trim();
 
-const ACCESS_EXPIRES_IN =
-  process.env.JWT_EXPIRES_IN ||
-  process.env.JWT_ACCESS_EXPIRATION ||
-  '15m';
+const ACCESS_EXPIRES_IN = (process.env.JWT_EXPIRES_IN || '15m').trim();
+const REFRESH_EXPIRES_IN = (process.env.JWT_REFRESH_EXPIRES_IN || '7d').trim();
 
-const REFRESH_EXPIRES_IN =
-  process.env.JWT_REFRESH_EXPIRES_IN ||
-  process.env.JWT_REFRESH_EXPIRATION ||
-  '7d';
+if (!getAccessSecret() || !getRefreshSecret()) {
+  console.warn('[Auth] PERINGATAN: JWT_ACCESS_SECRET dan/atau JWT_REFRESH_SECRET belum diatur di environment.');
+}
 
 const generateTokens = (user) => {
+  const accessSecret = getAccessSecret();
+  const refreshSecret = getRefreshSecret();
+
+  if (!accessSecret || !refreshSecret) {
+    const err = new Error('JWT_SECRET_MISSING');
+    err.code = 'JWT_SECRET_MISSING';
+    throw err;
+  }
+
   const payload = {
     id: user.id.toString(),
     name: user.nama_lengkap,
@@ -34,10 +34,10 @@ const generateTokens = (user) => {
     role: user.role,
   };
 
-  const accessToken = jwt.sign(payload, ACCESS_SECRET, { expiresIn: ACCESS_EXPIRES_IN });
+  const accessToken = jwt.sign(payload, accessSecret, { expiresIn: ACCESS_EXPIRES_IN });
   const refreshToken = jwt.sign(
     { id: user.id.toString(), jti: crypto.randomUUID() },
-    REFRESH_SECRET,
+    refreshSecret,
     { expiresIn: REFRESH_EXPIRES_IN }
   );
 
@@ -55,36 +55,62 @@ const mapAuthUser = (user) => ({
 });
 
 exports.register = async (req, res) => {
-  try {
-    const { nama_lengkap, username, email, password, role } = req.body;
-    if (!nama_lengkap || !username || !email || !password) {
-      return res.status(400).json({ message: 'Semua kolom registrasi wajib diisi.' });
-    }
+  const body = req.body || {};
+  const { nama_lengkap, username, email, password } = body;
 
-    const checkUser = await db.query(
+  const cleanName = typeof nama_lengkap === 'string' ? nama_lengkap.trim() : '';
+  const cleanUsername = typeof username === 'string' ? username.trim() : '';
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+
+  if (!cleanName || !cleanUsername || !cleanEmail || password === undefined || password === null || password === '') {
+    return res.status(400).json({ message: 'Semua kolom registrasi wajib diisi.' });
+  }
+
+  if (!EMAIL_PATTERN.test(cleanEmail)) {
+    return res.status(400).json({ message: 'Format email tidak valid.' });
+  }
+
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({ message: 'Password minimal 6 karakter.' });
+  }
+
+  if (!getAccessSecret() || !getRefreshSecret()) {
+    console.error('[Auth] register gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
+    return res.status(500).json({ message: 'Konfigurasi autentikasi server belum lengkap.' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const checkUser = await client.query(
       'SELECT id FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(username) = LOWER($2)',
-      [email.trim(), username.trim()]
+      [cleanEmail, cleanUsername]
     );
     if (checkUser.rows.length > 0) {
+      await client.query('ROLLBACK');
       return res.status(409).json({ message: 'Email atau username sudah terdaftar.' });
     }
 
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
-    const userRole = String(role || '').toUpperCase() === 'OWNER' ? 'OWNER' : 'KASIR';
 
-    const insertResult = await db.query(
+    // Registrasi publik selalu diberi role KASIR untuk mencegah privilege escalation.
+    // Akun OWNER hanya boleh dibuat melalui seeder database atau endpoint POST /api/users oleh OWNER.
+    const userRole = 'KASIR';
+
+    const insertResult = await client.query(
       `INSERT INTO users (nama_lengkap, username, email, password_hash, role, is_active)
        VALUES ($1, $2, $3, $4, $5, TRUE)
        RETURNING id, nama_lengkap, username, email, role, is_active, created_at`,
-      [nama_lengkap.trim(), username.trim(), email.trim(), passwordHash, userRole]
+      [cleanName, cleanUsername, cleanEmail, passwordHash, userRole]
     );
 
     const newUser = insertResult.rows[0];
     const { accessToken, refreshToken } = generateTokens(newUser);
 
-    // Simpan refresh_token ke database
-    await db.query('UPDATE users SET refresh_token = $1 WHERE id = $2', [refreshToken, newUser.id]);
+    await client.query('UPDATE users SET refresh_token = $1 WHERE id = $2', [refreshToken, newUser.id]);
+    await client.query('COMMIT');
 
     return res.status(201).json({
       access_token: accessToken,
@@ -92,21 +118,39 @@ exports.register = async (req, res) => {
       user: mapAuthUser(newUser),
     });
   } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      // ignore rollback error
+    }
+    if (error.code === '23505') {
+      return res.status(409).json({ message: 'Email atau username sudah terdaftar.' });
+    }
     console.error('Error in register:', error);
-    return res.status(500).json({ message: 'Terjadi kesalahan pada server saat registrasi.', error: error.message });
+    return res.status(500).json({ message: 'Terjadi kesalahan pada server saat registrasi.' });
+  } finally {
+    client.release();
   }
 };
 
 exports.login = async (req, res) => {
   try {
-    const { email, password } = req.body;
-    if (!email || !password) {
+    const body = req.body || {};
+    const email = typeof body.email === 'string' ? body.email.trim() : '';
+    const { password } = body;
+
+    if (!email || typeof password !== 'string' || !password) {
       return res.status(400).json({ message: 'Email dan password wajib diisi.' });
+    }
+
+    if (!getAccessSecret() || !getRefreshSecret()) {
+      console.error('[Auth] login gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
+      return res.status(500).json({ message: 'Konfigurasi autentikasi server belum lengkap.' });
     }
 
     const userResult = await db.query(
       'SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(username) = LOWER($1)',
-      [String(email).trim()]
+      [email]
     );
 
     if (userResult.rows.length === 0) {
@@ -118,24 +162,12 @@ exports.login = async (req, res) => {
       return res.status(403).json({ message: 'Akun Anda telah dinonaktifkan oleh Owner.' });
     }
 
-    // Cek password hash atau plain text fallback
-    let isPasswordValid = false;
-    try {
-      isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    } catch (_) {
-      isPasswordValid = false;
-    }
-    if (!isPasswordValid && password === user.password_hash) {
-      isPasswordValid = true;
-    }
-
+    const isPasswordValid = await bcrypt.compare(password, user.password_hash);
     if (!isPasswordValid) {
       return res.status(401).json({ message: 'Email atau kata sandi tidak valid.' });
     }
 
     const { accessToken, refreshToken } = generateTokens(user);
-
-    // Perbarui refresh_token di database
     await db.query('UPDATE users SET refresh_token = $1 WHERE id = $2', [refreshToken, user.id]);
 
     return res.json({
@@ -145,7 +177,7 @@ exports.login = async (req, res) => {
     });
   } catch (error) {
     console.error('Error in login:', error);
-    return res.status(500).json({ message: 'Terjadi kesalahan pada server saat login.', error: error.message });
+    return res.status(500).json({ message: 'Terjadi kesalahan pada server saat login.' });
   }
 };
 
@@ -159,10 +191,20 @@ exports.refreshToken = async (req, res) => {
       });
     }
 
+    const accessSecret = getAccessSecret();
+    const refreshSecret = getRefreshSecret();
+    if (!accessSecret || !refreshSecret) {
+      console.error('[Auth] refreshToken gagal: JWT_ACCESS_SECRET atau JWT_REFRESH_SECRET belum diatur.');
+      return res.status(500).json({
+        success: false,
+        message: 'Konfigurasi autentikasi server belum lengkap.',
+      });
+    }
+
     let decoded;
     try {
-      decoded = jwt.verify(refresh_token, REFRESH_SECRET);
-    } catch (err) {
+      decoded = jwt.verify(refresh_token, refreshSecret);
+    } catch (_) {
       return res.status(401).json({
         success: false,
         message: 'Refresh token tidak valid atau kedaluwarsa.',
@@ -207,7 +249,6 @@ exports.refreshToken = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Gagal memperbarui token.',
-      error: error.message,
     });
   }
 };
@@ -228,7 +269,6 @@ exports.logout = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Gagal melakukan logout.',
-      error: error.message,
     });
   }
 };
